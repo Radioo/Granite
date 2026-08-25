@@ -424,6 +424,8 @@ void WSI::reinit_surface_and_swapchain(VkSurfaceKHR new_surface)
 	update_framebuffer(swapchain_width, swapchain_height);
 }
 
+static constexpr uint64_t PresentWaitTimeout = 100ull * 1000 * 1000;
+
 VkResult WSI::wait_for_present(uint64_t id, uint64_t timeout)
 {
 	if (!swapchain)
@@ -524,7 +526,7 @@ void WSI::drain_swapchain(bool in_tear_down)
 	}
 	else if (swapchain != VK_NULL_HANDLE)
 	{
-		wait_for_present(present_last_id);
+		wait_for_present(present_last_id, PresentWaitTimeout);
 
 		device->external_queue_lock();
 		table->vkDeviceWaitIdle(device->get_device());
@@ -547,6 +549,7 @@ void WSI::tear_down_swapchain()
 	has_acquired_swapchain_index = false;
 	next_present_id = 1;
 	present_last_id = 0;
+	present_wait_stalled = false;
 	device->set_present_id(VK_NULL_HANDLE, 0);
 }
 
@@ -680,12 +683,29 @@ void WSI::wait_swapchain_latency()
 		auto begin_wait = Util::get_current_time_nsecs();
 #endif
 		auto wait_ts = device->write_calibrated_timestamp();
-		auto wait_result = wait_for_present(target);
+		auto wait_result = wait_for_present(target, present_wait_stalled ? 0 : PresentWaitTimeout);
 
 		device->register_time_interval("WSI", std::move(wait_ts),
 		                               device->write_calibrated_timestamp(), "wait_frame_latency");
-		if (wait_result < 0)
-			LOGE("vkWaitForPresentKHR failed, vr %d.\n", wait_result);
+
+		if (wait_result == VK_TIMEOUT)
+		{
+			if (!present_wait_stalled)
+			{
+				present_wait_stalled = true;
+				LOGW("Presentation is not retiring, suspending frame latency waits.\n");
+			}
+		}
+		else
+		{
+			if (present_wait_stalled)
+			{
+				present_wait_stalled = false;
+				LOGI("Presentation retired again, resuming frame latency waits.\n");
+			}
+			if (wait_result < 0)
+				LOGE("vkWaitForPresentKHR failed, vr %d.\n", wait_result);
+		}
 #ifdef VULKAN_WSI_TIMING_DEBUG
 		auto end_wait = Util::get_current_time_nsecs();
 				LOGI("WaitForPresentKHR took %.3f ms.\n", 1e-6 * double(end_wait - begin_wait));
@@ -2775,6 +2795,7 @@ WSI::SwapchainError WSI::init_swapchain(unsigned width, unsigned height)
 	has_acquired_swapchain_index = false;
 	next_present_id = 1;
 	present_last_id = 0;
+	present_wait_stalled = false;
 	device->set_present_id(VK_NULL_HANDLE, 0);
 
 	if (res == VK_SUCCESS && device->get_device_features().supports_low_latency2_nv)

@@ -451,6 +451,7 @@ private:
 	uint64_t present_last_id = 0;
 	unsigned present_frame_latency = 0;
 	bool supports_present_wait2 = false;
+	bool present_wait_stalled = false;
 
 	struct
 	{
