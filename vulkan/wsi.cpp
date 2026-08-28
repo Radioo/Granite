@@ -70,6 +70,11 @@ WSI::WSI()
 	hdr_metadata.maxFrameAverageLightLevel = 200.0f;
 }
 
+void WSI::set_present_timing_enabled(bool enable)
+{
+	present_timing_enable = enable;
+}
+
 void WSI::set_present_wait_latency(uint32_t latency)
 {
 	present_frame_latency = latency;
@@ -2281,7 +2286,7 @@ static bool init_surface_info(Device &device, WSIPlatform &platform,
 		{
 			LOGI("Win32: Opting out of exclusive full-screen!\n");
 			info.exclusive_info.fullScreenExclusive =
-				prefer_exclusive ? VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT : VK_FULL_SCREEN_EXCLUSIVE_DISALLOWED_EXT;
+				prefer_exclusive ? VK_FULL_SCREEN_EXCLUSIVE_ALLOWED_EXT : VK_FULL_SCREEN_EXCLUSIVE_DEFAULT_EXT;
 		}
 	}
 #else
@@ -2332,14 +2337,29 @@ static bool init_surface_info(Device &device, WSIPlatform &platform,
 			allow_mailbox = false;
 #endif
 
-		for (auto &mode : present_modes)
+		static const VkPresentModeKHR preference[] = {
+			VK_PRESENT_MODE_IMMEDIATE_KHR,
+			VK_PRESENT_MODE_MAILBOX_KHR,
+		};
+
+		for (auto preferred : preference)
 		{
-			if ((allow_immediate && mode == VK_PRESENT_MODE_IMMEDIATE_KHR) ||
-			    (allow_mailbox && mode == VK_PRESENT_MODE_MAILBOX_KHR))
+			if (preferred == VK_PRESENT_MODE_IMMEDIATE_KHR && !allow_immediate)
+				continue;
+			if (preferred == VK_PRESENT_MODE_MAILBOX_KHR && !allow_mailbox)
+				continue;
+
+			for (auto &mode : present_modes)
 			{
-				swapchain_present_mode = mode;
-				break;
+				if (mode == preferred)
+				{
+					swapchain_present_mode = mode;
+					break;
+				}
 			}
+
+			if (swapchain_present_mode != VK_PRESENT_MODE_FIFO_KHR)
+				break;
 		}
 	}
 
@@ -2747,7 +2767,8 @@ WSI::SwapchainError WSI::init_swapchain(unsigned width, unsigned height)
 
 	platform->event_swapchain_destroyed();
 
-	supports_present_timing.feedback = surface_info.present_timing.presentTimingSupported ?
+	supports_present_timing.feedback =
+			present_timing_enable && surface_info.present_timing.presentTimingSupported ?
 			surface_info.present_timing.presentStageQueries : 0;
 
 	// Only ackknowledge present stages we understand in case there are future extensions.
@@ -2757,10 +2778,12 @@ WSI::SwapchainError WSI::init_swapchain(unsigned width, unsigned height)
 			VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_OUT_BIT_EXT |
 			VK_PRESENT_STAGE_IMAGE_FIRST_PIXEL_VISIBLE_BIT_EXT;
 
-	supports_present_timing.absolute = surface_info.present_timing.presentTimingSupported &&
+	supports_present_timing.absolute = present_timing_enable &&
+	                                   surface_info.present_timing.presentTimingSupported &&
 	                                   surface_info.present_timing.presentAtAbsoluteTimeSupported;
 
-	supports_present_timing.relative = surface_info.present_timing.presentTimingSupported &&
+	supports_present_timing.relative = present_timing_enable &&
+	                                   surface_info.present_timing.presentTimingSupported &&
 	                                   surface_info.present_timing.presentAtRelativeTimeSupported;
 
 	if (supports_present_wait2)

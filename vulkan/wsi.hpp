@@ -313,6 +313,7 @@ public:
 	// Allows 1 frame worth of work for CPU to keep GPU fed properly.
 	// 2 -> Conservative, but useful when GPU bound to avoid pumping. Forced when using low gpu submit latency path.
 	void set_present_wait_latency(uint32_t latency);
+	void set_present_timing_enabled(bool enable);
 
 	// For external swapchains we don't have a normal acquire -> present cycle.
 	// - set_external_frame()
@@ -402,6 +403,7 @@ private:
 	void emit_end_of_frame_markers();
 
 	VkPresentModeKHR active_present_mode = VK_PRESENT_MODE_FIFO_KHR;
+	bool present_timing_enable = true;
 	std::vector<VkPresentModeKHR> present_mode_compat_group;
 	bool update_active_presentation_mode(PresentMode mode);
 
