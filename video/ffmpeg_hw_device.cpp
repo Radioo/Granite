@@ -114,6 +114,8 @@ struct FFmpegHWDevice::Impl
 					qf.video_caps = VkVideoCodecOperationFlagBitsKHR(qf.video_caps | VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR);
 				if (device->get_device_features().supports_video_encode_h265)
 					qf.video_caps = VkVideoCodecOperationFlagBitsKHR(qf.video_caps | VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR);
+				if (device->get_device_features().supports_video_encode_av1)
+					qf.video_caps = VkVideoCodecOperationFlagBitsKHR(qf.video_caps | VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR);
 			}
 
 			if (q.family_indices[Vulkan::QUEUE_INDEX_VIDEO_DECODE] != UINT32_MAX)
@@ -123,8 +125,19 @@ struct FFmpegHWDevice::Impl
 					qf.video_caps = VkVideoCodecOperationFlagBitsKHR(qf.video_caps | VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR);
 				if (device->get_device_features().supports_video_decode_h265)
 					qf.video_caps = VkVideoCodecOperationFlagBitsKHR(qf.video_caps | VK_VIDEO_CODEC_OPERATION_DECODE_H265_BIT_KHR);
+				if (device->get_device_features().supports_video_decode_av1)
+					qf.video_caps = VkVideoCodecOperationFlagBitsKHR(qf.video_caps | VK_VIDEO_CODEC_OPERATION_DECODE_AV1_BIT_KHR);
 			}
 
+#if defined(_MSC_VER)
+#define DISABLE_DEPRECATION_WARNINGS __pragma(warning(push)) __pragma(warning(disable:4996))
+#define ENABLE_DEPRECATION_WARNINGS  __pragma(warning(pop))
+#else
+#define DISABLE_DEPRECATION_WARNINGS _Pragma("GCC diagnostic push") _Pragma("GCC diagnostic ignored \"-Wdeprecated-declarations\"")
+#define ENABLE_DEPRECATION_WARNINGS  _Pragma("GCC diagnostic pop")
+#endif
+
+DISABLE_DEPRECATION_WARNINGS
 			vk->lock_queue = [](AVHWDeviceContext *ctx, uint32_t, uint32_t) {
 				auto *self = static_cast<Impl *>(ctx->user_opaque);
 				self->device->external_queue_lock();
@@ -134,6 +147,7 @@ struct FFmpegHWDevice::Impl
 				auto *self = static_cast<Impl *>(ctx->user_opaque);
 				self->device->external_queue_unlock();
 			};
+ENABLE_DEPRECATION_WARNINGS
 
 			if (av_hwdevice_ctx_init(hw_dev) >= 0)
 			{
@@ -224,6 +238,22 @@ struct FFmpegHWDevice::Impl
 
 			if ((config->methods & (AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX | AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX)) != 0)
 				init_hw_device_ctx(config);
+		}
+
+		if (!type || strcmp(type, "none") != 0)
+		{
+			// Didn't find a match, just pick the first and best.
+			for (int i = 0; !hw_device; i++)
+			{
+				const AVCodecHWConfig *config = avcodec_get_hw_config(av_codec, i);
+				if (!config)
+					break;
+				if (config->device_type == AV_HWDEVICE_TYPE_NONE)
+					continue;
+
+				if ((config->methods & (AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX | AV_CODEC_HW_CONFIG_METHOD_HW_FRAMES_CTX)) != 0)
+					init_hw_device_ctx(config);
+			}
 		}
 
 		return hw_device != nullptr;
@@ -328,7 +358,7 @@ static AVPixelFormat get_pixel_format(AVCodecContext *ctx, const enum AVPixelFor
 				auto *frames = reinterpret_cast<AVHWFramesContext *>(ctx->hw_frames_ctx->data);
 				auto *vk = static_cast<AVVulkanFramesContext *>(frames->hwctx);
 				// We take views of individual planes if we don't get a clean YCbCr sampler, need this.
-				vk->img_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+				vk->img_flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
 
 				if (av_hwframe_ctx_init(ctx->hw_frames_ctx) < 0)
 				{

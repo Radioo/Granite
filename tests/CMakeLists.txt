@@ -96,6 +96,9 @@ target_compile_definitions(fragment-output-components PRIVATE ASSET_DIRECTORY=\"
 add_granite_application(basic-compute basic_compute.cpp)
 target_compile_definitions(basic-compute PRIVATE ASSET_DIRECTORY=\"${CMAKE_CURRENT_SOURCE_DIR}/assets\")
 
+add_granite_application(wmma-test wmma.cpp)
+target_compile_definitions(wmma-test PRIVATE ASSET_DIRECTORY=\"${CMAKE_CURRENT_SOURCE_DIR}/assets\")
+
 add_granite_application(ray-query ray_query_test.cpp)
 target_compile_definitions(ray-query PRIVATE ASSET_DIRECTORY=\"${CMAKE_CURRENT_SOURCE_DIR}/assets\")
 
@@ -194,6 +197,9 @@ endif()
 
 add_granite_offline_tool(linkage-test linkage_test.cpp)
 add_granite_offline_tool(external-objects external_objects.cpp)
+if ((NOT WIN32) AND (NOT ANDROID))
+    add_granite_offline_tool(external-object-overlap external_object_overlap.cpp)
+endif()
 add_granite_offline_tool(performance-query performance_query.cpp)
 add_granite_offline_tool(asset-manager-test asset_manager_test.cpp)
 

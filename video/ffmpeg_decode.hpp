@@ -20,7 +20,11 @@ struct VideoFrame
 	Vulkan::Semaphore sem;
 	unsigned index = 0;
 	double pts = 0.0;
-	double done_ts = 0.0;
+	uint64_t done_ts = 0;
+
+	// If not null, image must be sampled with this immutable YCbCr sampler.
+	const Vulkan::ImmutableSampler *immutable_sampler = nullptr;
+	VkColorSpaceKHR color_space = VK_COLOR_SPACE_PASS_THROUGH_EXT;
 };
 
 class DemuxerIOInterface
@@ -45,6 +49,7 @@ public:
 		bool mipgen = false;
 		bool realtime = false;
 		bool blocking = false;
+		unsigned threads = 0;
 		float target_video_buffer_time = 0.2f;
 		float target_realtime_audio_buffer_time = 0.5f;
 		const char *hwdevice = nullptr;

@@ -84,6 +84,8 @@ struct VideoEncoder::YCbCrPipelineData
 	PlaneLayout planes[3] = {};
 	unsigned num_planes = 0;
 
+	PyroEnc::EncoderDirectYCbCrImageInfo pyro_image = {};
+
 	VideoScaler scaler;
 
 	AVFrame *hw_frame = nullptr;
@@ -110,7 +112,7 @@ struct VideoEncoder::Impl final
 	bool encode_frame(const uint8_t *buffer, const PlaneLayout *planes, unsigned num_planes,
 	                  int64_t pts, int compensate_audio_us);
 	bool encode_frame(AVFrame *hw_frame, int64_t pts, int compensate_audio_us);
-	bool encode_frame(const Vulkan::ImageView &view, int64_t pts, int compensate_audio_us);
+	bool encode_frame(const PyroEnc::EncoderDirectYCbCrImageInfo &image, int64_t pts, int compensate_audio_us);
 	bool encode_frame(const PyroWave::ViewBuffers &views, int64_t pts, int compensate_audio_us);
 	~Impl();
 
@@ -133,8 +135,12 @@ struct VideoEncoder::Impl final
 	bool init_video_codec_av(const AVCodec *codec);
 	bool init_video_codec_pyro(PyroEnc::Profile profile);
 	bool init_video_codec_pyrowave();
+	bool init_video_codec_pyrowave_buffers(unsigned bitrate_kbits);
 	bool init_video_codec();
 	bool init_audio_codec();
+
+	bool update_bitrate_async();
+	std::atomic<unsigned> update_bitrate_kbits = {};
 
 	std::vector<int16_t> audio_buffer_s16;
 
@@ -142,7 +148,6 @@ struct VideoEncoder::Impl final
 	{
 		int64_t next_lower_bound_pts = 0;
 		int64_t next_upper_bound_pts = 0;
-		int64_t base_pts = 0;
 	} realtime_pts;
 	int64_t encode_video_pts = 0;
 	int64_t encode_audio_pts = 0;
@@ -292,7 +297,7 @@ static bool format_needs_downsample(VideoEncoder::Format fmt)
 
 int64_t VideoEncoder::Impl::sample_realtime_pts() const
 {
-	return int64_t(Util::get_current_time_nsecs() / 1000) - realtime_pts.base_pts;
+	return Util::get_current_time_nsecs() / 1000;
 }
 
 #ifdef HAVE_GRANITE_AUDIO
@@ -461,9 +466,20 @@ void VideoEncoder::Impl::write_frames_interleaved_f32(const float *data, size_t 
 }
 #endif
 
+bool VideoEncoder::Impl::update_bitrate_async()
+{
+	auto new_value = update_bitrate_kbits.exchange(0, std::memory_order_acq_rel);
+	if (new_value)
+		options.bitrate_kbits = new_value;
+	return new_value != 0;
+}
+
 bool VideoEncoder::Impl::encode_frame(const PyroWave::ViewBuffers &views, int64_t pts, int compensate_audio_us)
 {
 	assert(mux_stream_callback);
+
+	if (update_bitrate_async() && !init_video_codec_pyrowave_buffers(options.bitrate_kbits))
+		return false;
 
 	auto cmd = device->request_command_buffer(Vulkan::CommandBuffer::Type::AsyncCompute);
 	pyrowave_encoder.encode(*cmd, views, pyrowave.buffers);
@@ -478,6 +494,8 @@ bool VideoEncoder::Impl::encode_frame(const PyroWave::ViewBuffers &views, int64_
 	device->submit(cmd, &fence);
 	fence->wait();
 
+	auto start_ts = device->write_calibrated_timestamp();
+
 	const auto *mapped_meta = device->map_host_buffer(*pyrowave.meta_cpu, Vulkan::MEMORY_ACCESS_READ_BIT);
 	const auto *mapped_bits = device->map_host_buffer(*pyrowave.bitstream_cpu, Vulkan::MEMORY_ACCESS_READ_BIT);
 
@@ -488,14 +506,22 @@ bool VideoEncoder::Impl::encode_frame(const PyroWave::ViewBuffers &views, int64_
 	                                                pyrowave.bitstream.size(),
 	                                                mapped_meta, mapped_bits);
 
+	auto end_ts = device->write_calibrated_timestamp();
+	device->register_time_interval("Encode", std::move(start_ts), std::move(end_ts), "pyrowave-packetize");
+
 	(void)out_packets;
 	assert(num_packets == out_packets);
+
+	start_ts = device->write_calibrated_timestamp();
 
 	for (auto &packet : pyrowave.packets)
 	{
 		mux_stream_callback->write_video_packet(
 				pts, pts, pyrowave.bitstream.data() + packet.offset, packet.size, true);
 	}
+
+	end_ts = device->write_calibrated_timestamp();
+	device->register_time_interval("Encode", std::move(start_ts), std::move(end_ts), "network");
 
 	audio_compensate_us.store(compensate_audio_us, std::memory_order_relaxed);
 
@@ -510,22 +536,24 @@ bool VideoEncoder::Impl::encode_frame(const PyroWave::ViewBuffers &views, int64_
 	return true;
 }
 
-bool VideoEncoder::Impl::encode_frame(const Vulkan::ImageView &view, int64_t pts, int compensate_audio_us)
+bool VideoEncoder::Impl::encode_frame(const PyroEnc::EncoderDirectYCbCrImageInfo &image, int64_t pts, int compensate_audio_us)
 {
 	assert(mux_stream_callback);
 
 	PyroEnc::FrameInfo frame = {};
 	frame.pts = pts;
 	frame.force_idr = mux_stream_callback->should_force_idr();
-	frame.width = view.get_view_width();
-	frame.height = view.get_view_height();
-	frame.view = view.get_view().view;
+	frame.width = image.active_width;
+	frame.height = image.active_height;
+	frame.view = image.proxy_image_view;
 
 	device->external_queue_lock();
 	auto send_result = pyro_encoder.send_frame(frame);
 	device->external_queue_unlock();
 	if (send_result != PyroEnc::Result::Success)
 		return false;
+
+	auto start_ts = device->write_calibrated_timestamp();
 
 	PyroEnc::EncodedFrame encoded_frame;
 	while (pyro_encoder.receive_encoded_frame(encoded_frame) == PyroEnc::Result::Success)
@@ -536,6 +564,15 @@ bool VideoEncoder::Impl::encode_frame(const Vulkan::ImageView &view, int64_t pts
 			LOGE("Failed to wait for packet.\n");
 			return false;
 		}
+
+		if (start_ts)
+		{
+			auto end_ts = device->write_calibrated_timestamp();
+			device->register_time_interval("Encode", std::move(start_ts), std::move(end_ts), "pyroenc-encode");
+			start_ts = {};
+		}
+
+		auto packet_start_ts = device->write_calibrated_timestamp();
 
 		if (encoded_frame.is_idr())
 		{
@@ -557,6 +594,9 @@ bool VideoEncoder::Impl::encode_frame(const Vulkan::ImageView &view, int64_t pts
 					encoded_frame.get_payload(), encoded_frame.get_size(),
 					false);
 		}
+
+		auto packet_end_ts = device->write_calibrated_timestamp();
+		device->register_time_interval("Encode", std::move(packet_start_ts), std::move(packet_end_ts), "network");
 	}
 
 	audio_compensate_us.store(compensate_audio_us, std::memory_order_relaxed);
@@ -574,6 +614,8 @@ bool VideoEncoder::Impl::encode_frame(const Vulkan::ImageView &view, int64_t pts
 
 bool VideoEncoder::Impl::encode_frame(AVFrame *hw_frame, int64_t pts, int compensate_audio_us)
 {
+	auto start_ts = device->write_calibrated_timestamp();
+
 	if (options.walltime_to_pts)
 		hw_frame->pts = pts;
 	else
@@ -591,6 +633,9 @@ bool VideoEncoder::Impl::encode_frame(AVFrame *hw_frame, int64_t pts, int compen
 		LOGE("Failed to drain video packets.\n");
 		return false;
 	}
+
+	auto end_ts = device->write_calibrated_timestamp();
+	device->register_time_interval("Encode", std::move(start_ts), std::move(end_ts), "avcodec-encode");
 
 	audio_compensate_us.store(compensate_audio_us, std::memory_order_relaxed);
 
@@ -614,6 +659,8 @@ bool VideoEncoder::Impl::encode_frame(const uint8_t *buffer, const PlaneLayout *
 		return false;
 	}
 
+	auto start_ts = device->write_calibrated_timestamp();
+
 	int ret;
 
 	if ((ret = av_frame_make_writable(video.av_frame)) < 0)
@@ -626,6 +673,7 @@ bool VideoEncoder::Impl::encode_frame(const uint8_t *buffer, const PlaneLayout *
 	// Ideally we'd be able to set the data pointers directly in AVFrame,
 	// but encoder reference buffers probably require a copy anyways ...
 	unsigned pix_size = options.format != VideoEncoder::Format::NV12 &&
+	                    options.format != VideoEncoder::Format::YUV444P &&
 	                    options.format != VideoEncoder::Format::YUV420P ? 2 : 1;
 	const auto *src_luma = buffer + planes[0].offset;
 	const auto *src_chroma = buffer + planes[1].offset;
@@ -743,6 +791,9 @@ bool VideoEncoder::Impl::encode_frame(const uint8_t *buffer, const PlaneLayout *
 		return false;
 	}
 
+	auto end_ts = device->write_calibrated_timestamp();
+	device->register_time_interval("Encode", std::move(start_ts), std::move(end_ts), "avcodec-encode");
+
 	audio_compensate_us.store(compensate_audio_us, std::memory_order_relaxed);
 
 #ifdef HAVE_GRANITE_AUDIO
@@ -813,11 +864,14 @@ bool VideoEncoder::Impl::drain_packets(CodecStream &stream)
 		{
 			if (&stream == &video)
 			{
+				auto start_ts = device->write_calibrated_timestamp();
 				mux_stream_callback->write_video_packet(
 						stream.av_pkt->pts,
 						stream.av_pkt->dts,
 						stream.av_pkt->data, stream.av_pkt->size,
 						(stream.av_pkt->flags & AV_PKT_FLAG_KEY) != 0);
+				auto end_ts = device->write_calibrated_timestamp();
+				device->register_time_interval("Encode", std::move(start_ts), std::move(end_ts), "network");
 			}
 			else if (&stream == &audio)
 			{
@@ -1173,6 +1227,17 @@ bool VideoEncoder::Impl::init_video_codec_av(const AVCodec *codec)
 			av_dict_set_int(&opts, "async_depth", 1, 0);
 	}
 
+	bool is_ffv1 = strcmp(options.encoder, "ffv1") == 0;
+	if (is_ffv1)
+	{
+		av_dict_set_int(&opts, "level", 3, 0);
+		if (options.threads)
+		{
+			av_dict_set_int(&opts, "slices", std::min<uint32_t>(16u, options.threads), 0);
+			av_dict_set_int(&opts, "threads", std::min<uint32_t>(16u, options.threads), 0);
+		}
+	}
+
 	video.av_ctx->bit_rate = options.bitrate_kbits * 1000;
 	video.av_ctx->rc_buffer_size = options.vbv_size_kbits * 1000;
 	video.av_ctx->rc_max_rate = options.max_bitrate_kbits * 1000;
@@ -1269,7 +1334,6 @@ bool VideoEncoder::Impl::init_video_codec_av(const AVCodec *codec)
 		case AV_CODEC_ID_AV1:
 			return PYRO_VIDEO_CODEC_AV1;
 		default:
-			LOGW("Unknown video codec %d.\n", id);
 			return PYRO_VIDEO_CODEC_NONE;
 		}
 	};
@@ -1283,8 +1347,8 @@ bool VideoEncoder::Impl::init_video_codec_av(const AVCodec *codec)
 	if (format_needs_downsample(options.format))
 	{
 		pyro_codec.video_color_profile = options.hdr10 ?
-		                                 PYRO_VIDEO_COLOR_BT2020NCL_PQ_LIMITED_LEFT_CHROMA_420 :
-		                                 PYRO_VIDEO_COLOR_BT709_LIMITED_LEFT_CHROMA_420;
+		                                 PYRO_VIDEO_COLOR_BT2020NCL_PQ_FULL_CENTER_CHROMA_420 :
+		                                 PYRO_VIDEO_COLOR_BT709_FULL_CENTER_CHROMA_420;
 	}
 	else
 	{
@@ -1297,6 +1361,43 @@ bool VideoEncoder::Impl::init_video_codec_av(const AVCodec *codec)
 	if (!video.av_pkt)
 		return false;
 	return true;
+}
+
+bool VideoEncoder::Impl::init_video_codec_pyrowave_buffers(unsigned bitrate_kbits)
+{
+	pyrowave.payload_size = (1000ull * bitrate_kbits * options.frame_timebase.num) /
+	                        (options.frame_timebase.den * 8);
+
+	pyrowave.payload_size &= ~3;
+
+	Vulkan::BufferCreateInfo bufinfo = {};
+	bufinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+					VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+					VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+
+	bufinfo.size = pyrowave.payload_size + pyrowave_encoder.get_meta_required_size();
+	bufinfo.domain = Vulkan::BufferDomain::Device;
+	pyrowave.bitstream_gpu = device->create_buffer(bufinfo);
+	bufinfo.domain = Vulkan::BufferDomain::CachedHost;
+	pyrowave.bitstream_cpu = device->create_buffer(bufinfo);
+
+	bufinfo.size = pyrowave_encoder.get_meta_required_size();
+	bufinfo.domain = Vulkan::BufferDomain::Device;
+	pyrowave.meta_gpu = device->create_buffer(bufinfo);
+	bufinfo.domain = Vulkan::BufferDomain::CachedHost;
+	pyrowave.meta_cpu = device->create_buffer(bufinfo);
+
+	pyrowave.buffers.target_size = pyrowave.payload_size;
+	pyrowave.buffers.bitstream.buffer = pyrowave.bitstream_gpu.get();
+	pyrowave.buffers.bitstream.offset = 0;
+	pyrowave.buffers.bitstream.size = pyrowave.bitstream_gpu->get_create_info().size;
+	pyrowave.buffers.meta.buffer = pyrowave.meta_gpu.get();
+	pyrowave.buffers.meta.offset = 0;
+	pyrowave.buffers.meta.size = pyrowave.meta_gpu->get_create_info().size;
+
+	pyrowave.bitstream.resize(pyrowave.payload_size);
+
+	return pyrowave.bitstream_gpu && pyrowave.bitstream_cpu && pyrowave.meta_gpu && pyrowave.meta_cpu;
 }
 
 bool VideoEncoder::Impl::init_video_codec_pyrowave()
@@ -1326,39 +1427,7 @@ bool VideoEncoder::Impl::init_video_codec_pyrowave()
 		                                 PYRO_VIDEO_COLOR_BT709_FULL_CHROMA_444;
 	}
 
-	pyrowave.payload_size = (1000ull * options.bitrate_kbits * options.frame_timebase.num) /
-	                        (options.frame_timebase.den * 8);
-
-	pyrowave.payload_size &= ~3;
-
-	Vulkan::BufferCreateInfo bufinfo = {};
-	bufinfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-	                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-	                VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
-
-	bufinfo.size = pyrowave.payload_size + pyrowave_encoder.get_meta_required_size();
-	bufinfo.domain = Vulkan::BufferDomain::Device;
-	pyrowave.bitstream_gpu = device->create_buffer(bufinfo);
-	bufinfo.domain = Vulkan::BufferDomain::CachedHost;
-	pyrowave.bitstream_cpu = device->create_buffer(bufinfo);
-
-	bufinfo.size = pyrowave_encoder.get_meta_required_size();
-	bufinfo.domain = Vulkan::BufferDomain::Device;
-	pyrowave.meta_gpu = device->create_buffer(bufinfo);
-	bufinfo.domain = Vulkan::BufferDomain::CachedHost;
-	pyrowave.meta_cpu = device->create_buffer(bufinfo);
-
-	pyrowave.buffers.target_size = pyrowave.payload_size;
-	pyrowave.buffers.bitstream.buffer = pyrowave.bitstream_gpu.get();
-	pyrowave.buffers.bitstream.offset = 0;
-	pyrowave.buffers.bitstream.size = pyrowave.bitstream_gpu->get_create_info().size;
-	pyrowave.buffers.meta.buffer = pyrowave.meta_gpu.get();
-	pyrowave.buffers.meta.offset = 0;
-	pyrowave.buffers.meta.size = pyrowave.meta_gpu->get_create_info().size;
-
-	pyrowave.bitstream.resize(pyrowave.payload_size);
-
-	return true;
+	return init_video_codec_pyrowave_buffers(options.bitrate_kbits);
 }
 
 bool VideoEncoder::Impl::init_video_codec_pyro(PyroEnc::Profile profile)
@@ -1366,7 +1435,7 @@ bool VideoEncoder::Impl::init_video_codec_pyro(PyroEnc::Profile profile)
 	PyroEnc::EncoderCreateInfo pyro_info = {};
 	pyro_info.profile = profile;
 	pyro_info.hints.tuning = options.low_latency ?
-			VK_VIDEO_ENCODE_TUNING_MODE_LOW_LATENCY_KHR : VK_VIDEO_ENCODE_TUNING_MODE_HIGH_QUALITY_KHR;
+			VK_VIDEO_ENCODE_TUNING_MODE_ULTRA_LOW_LATENCY_KHR : VK_VIDEO_ENCODE_TUNING_MODE_HIGH_QUALITY_KHR;
 	pyro_info.hints.usage = options.low_latency ?
 			VK_VIDEO_ENCODE_USAGE_STREAMING_BIT_KHR : VK_VIDEO_ENCODE_USAGE_RECORDING_BIT_KHR;
 	pyro_info.hints.content = VK_VIDEO_ENCODE_CONTENT_RENDERED_BIT_KHR;
@@ -1384,6 +1453,19 @@ bool VideoEncoder::Impl::init_video_codec_pyro(PyroEnc::Profile profile)
 	pyro_info.conversion_queue.queue = device->get_queue_info().queues[Vulkan::QUEUE_INDEX_COMPUTE];
 	pyro_info.conversion_queue.family_index = device->get_queue_info().family_indices[Vulkan::QUEUE_INDEX_COMPUTE];
 
+	PyroEnc::EncoderDirectYCbCrInfo direct_info = {};
+	direct_info.chroma_location_x = VK_CHROMA_LOCATION_MIDPOINT;
+	direct_info.chroma_location_y = VK_CHROMA_LOCATION_MIDPOINT;
+	direct_info.color_space =
+		options.hdr10 ? VK_COLOR_SPACE_HDR10_ST2084_EXT : VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
+	direct_info.ycbcr_range = VK_SAMPLER_YCBCR_RANGE_ITU_FULL;
+	direct_info.ycbcr_conversion =
+		options.hdr10 ? VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_2020 : VK_SAMPLER_YCBCR_MODEL_CONVERSION_YCBCR_709;
+	pyro_info.direct_ycbcr_info = &direct_info;
+
+	if (options.gop_seconds >= 0.0f && device->get_device_features().intra_refresh_features.videoEncodeIntraRefresh)
+		pyro_info.intra_refresh_period = 32;
+
 	if (pyro_encoder.init_encoder(pyro_info) != PyroEnc::Result::Success)
 	{
 		LOGE("Failed to initialize pyro encoder.\n");
@@ -1394,6 +1476,12 @@ bool VideoEncoder::Impl::init_video_codec_pyro(PyroEnc::Profile profile)
 	rate_info.mode = options.low_latency ? PyroEnc::RateControlMode::CBR : PyroEnc::RateControlMode::VBR;
 	rate_info.bitrate_kbits = options.bitrate_kbits;
 	rate_info.max_bitrate_kbits = options.max_bitrate_kbits;
+
+	if (pyro_info.intra_refresh_period && !pyro_encoder.intra_refresh_enabled())
+	{
+		LOGE("Attempted to enable intra refresh, but it was not supported after all.\n");
+		return false;
+	}
 
 	if (options.gop_seconds < 0.0f)
 	{
@@ -1431,7 +1519,8 @@ bool VideoEncoder::Impl::init_video_codec_pyro(PyroEnc::Profile profile)
 	pyro_codec.height = pyro_info.height;
 	pyro_codec.frame_rate_num = pyro_info.frame_rate_num;
 	pyro_codec.frame_rate_den = pyro_info.frame_rate_den;
-	pyro_codec.video_color_profile = PYRO_VIDEO_COLOR_BT709_LIMITED_LEFT_CHROMA_420;
+	pyro_codec.video_color_profile =
+		options.hdr10 ? PYRO_VIDEO_COLOR_BT2020NCL_PQ_FULL_CENTER_CHROMA_420 : PYRO_VIDEO_COLOR_BT709_FULL_CENTER_CHROMA_420;
 
 	LOGI("Initialized PyroEnc encoder.\n");
 
@@ -1631,8 +1720,6 @@ bool VideoEncoder::Impl::init(Vulkan::Device *device_, const char *path, const O
 
 	av_dict_free(&muxer_opts);
 
-	realtime_pts.base_pts = int64_t(Util::get_current_time_nsecs() / 1000);
-
 	return true;
 }
 
@@ -1721,14 +1808,19 @@ void VideoEncoder::Impl::submit_process_rgb_pyro(Vulkan::CommandBufferHandle &cm
 {
 	if (cmd->get_command_buffer_type() == Vulkan::CommandBuffer::Type::AsyncCompute)
 	{
-		device->submit(cmd, &pipeline.fence);
+		Vulkan::Semaphore sem;
+		device->submit(cmd, &pipeline.fence, 1, &sem);
+		device->add_wait_semaphore(Vulkan::CommandBuffer::Type::VideoEncode, std::move(sem),
+		                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, true);
 	}
 	else
 	{
-		Vulkan::Semaphore sem;
-		device->submit(cmd, &pipeline.fence, 1, &sem);
-		device->add_wait_semaphore(Vulkan::CommandBuffer::Type::AsyncCompute, std::move(sem),
+		Vulkan::Semaphore sems[2];
+		device->submit(cmd, &pipeline.fence, 2, sems);
+		device->add_wait_semaphore(Vulkan::CommandBuffer::Type::AsyncCompute, std::move(sems[0]),
 		                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, true);
+		device->add_wait_semaphore(Vulkan::CommandBuffer::Type::VideoEncode, std::move(sems[1]),
+		                           VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, true);
 	}
 }
 
@@ -1867,13 +1959,58 @@ void VideoEncoder::process_rgb(Vulkan::CommandBuffer &cmd, YCbCrPipeline &pipeli
 	}
 #endif
 
+	if (impl->using_pyro_encoder)
+	{
+		if (impl->pyro_encoder.allocate_direct_ycbcr_image_info(pipeline.pyro_image) != PyroEnc::Result::Success)
+		{
+			LOGE("Failed to acquire pyroenc image? This should never happen ...\n");
+			return;
+		}
+
+		Vulkan::ImageCreateInfo info = {};
+		info.type = VK_IMAGE_TYPE_2D;
+		info.width = pipeline.pyro_image.active_width;
+		info.height = pipeline.pyro_image.active_height;
+		info.depth = 1;
+		info.format = pipeline.pyro_image.image_format;
+		info.usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_VIDEO_ENCODE_SRC_BIT_KHR;
+		info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+		info.layers = 1;
+		info.levels = 1;
+		info.domain = Vulkan::ImageDomain::Physical;
+		info.initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+		info.misc = Vulkan::IMAGE_MISC_NO_DEFAULT_VIEWS_BIT;
+		wrapped_image = device.wrap_image(info, pipeline.pyro_image.image);
+
+		Vulkan::ImageViewCreateInfo view_info = {};
+		view_info.image = wrapped_image.get();
+		view_info.view_type = VK_IMAGE_VIEW_TYPE_2D;
+
+		view_info.aspect = VK_IMAGE_ASPECT_PLANE_0_BIT;
+		view_info.format = pipeline.pyro_image.plane_formats[0];
+		wrapped_planes[0] = device.create_image_view(view_info);
+
+		view_info.aspect = VK_IMAGE_ASPECT_PLANE_1_BIT;
+		view_info.format = pipeline.pyro_image.plane_formats[1];
+		wrapped_planes[1] = device.create_image_view(view_info);
+
+		rescale_info.output_planes[0] = wrapped_planes[0].get();
+		rescale_info.output_planes[1] = wrapped_planes[1].get();
+		rescale_info.num_output_planes = 2;
+
+		cmd.image_barrier(*wrapped_image,
+		                  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL,
+		                  VK_PIPELINE_STAGE_NONE, VK_ACCESS_NONE,
+		                  VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT);
+	}
+
 	pipeline.scaler.rescale(cmd, rescale_info);
 
 	for (unsigned plane = 0; plane < pipeline.num_planes; plane++)
 	{
 		if (pipeline.output_planes[plane])
 		{
-			if (impl->using_pyrowave_encoder || impl->using_pyro_encoder)
+			if (impl->using_pyrowave_encoder)
 			{
 				cmd.image_barrier(*pipeline.output_planes[plane],
 								  VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_READ_ONLY_OPTIMAL,
@@ -1890,6 +2027,14 @@ void VideoEncoder::process_rgb(Vulkan::CommandBuffer &cmd, YCbCrPipeline &pipeli
 		}
 	}
 
+	if (impl->using_pyro_encoder)
+	{
+		cmd.image_barrier(*wrapped_image,
+		                  VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR,
+		                  VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
+		                  VK_PIPELINE_STAGE_NONE, VK_ACCESS_NONE);
+	}
+
 	if (pipeline.buffer)
 	{
 		for (unsigned plane = 0; plane < pipeline.num_planes; plane++)
@@ -1904,6 +2049,11 @@ void VideoEncoder::process_rgb(Vulkan::CommandBuffer &cmd, YCbCrPipeline &pipeli
 		cmd.barrier(VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
 		            VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
 	}
+}
+
+void VideoEncoder::update_bitrate_kbits(unsigned bitrate_kbits)
+{
+	impl->update_bitrate_kbits.exchange(bitrate_kbits, std::memory_order_acq_rel);
 }
 
 bool VideoEncoder::encode_frame(YCbCrPipeline &pipeline_ptr, int64_t pts, int compensate_audio_us)
@@ -1925,7 +2075,7 @@ bool VideoEncoder::encode_frame(YCbCrPipeline &pipeline_ptr, int64_t pts, int co
 
 	if (impl->using_pyro_encoder)
 	{
-		ret = impl->encode_frame(pipeline.output_planes[0]->get_view(), pts, compensate_audio_us);
+		ret = impl->encode_frame(pipeline.pyro_image, pts, compensate_audio_us);
 	}
 	else if (pipeline.hw_frame)
 	{
@@ -1984,50 +2134,43 @@ VideoEncoder::YCbCrPipeline VideoEncoder::create_ycbcr_pipeline(const FFmpegEnco
 	unsigned pixel_size;
 
 	if (impl->using_pyro_encoder)
+		return pipeline_ptr;
+
+	switch (impl->options.format)
 	{
-		pipeline.num_planes = 1;
-		luma_format = VK_FORMAT_A2B10G10R10_UNORM_PACK32;
-		chroma_format = VK_FORMAT_UNDEFINED;
-		pixel_size = 4;
-	}
-	else
-	{
-		switch (impl->options.format)
-		{
-		case Format::NV12:
-			pixel_size = 1;
-			luma_format = VK_FORMAT_R8_UNORM;
-			chroma_format = VK_FORMAT_R8G8_UNORM;
-			pipeline.num_planes = 2;
-			break;
+	case Format::NV12:
+		pixel_size = 1;
+		luma_format = VK_FORMAT_R8_UNORM;
+		chroma_format = VK_FORMAT_R8G8_UNORM;
+		pipeline.num_planes = 2;
+		break;
 
-		case Format::P010:
-		case Format::P016:
-			pixel_size = 2;
-			luma_format = VK_FORMAT_R16_UNORM;
-			chroma_format = VK_FORMAT_R16G16_UNORM;
-			pipeline.num_planes = 2;
-			break;
+	case Format::P010:
+	case Format::P016:
+		pixel_size = 2;
+		luma_format = VK_FORMAT_R16_UNORM;
+		chroma_format = VK_FORMAT_R16G16_UNORM;
+		pipeline.num_planes = 2;
+		break;
 
-		case Format::YUV420P:
-		case Format::YUV444P:
-			pixel_size = 1;
-			luma_format = VK_FORMAT_R8_UNORM;
-			chroma_format = VK_FORMAT_R8_UNORM;
-			pipeline.num_planes = 3;
-			break;
+	case Format::YUV420P:
+	case Format::YUV444P:
+		pixel_size = 1;
+		luma_format = VK_FORMAT_R8_UNORM;
+		chroma_format = VK_FORMAT_R8_UNORM;
+		pipeline.num_planes = 3;
+		break;
 
-		case Format::YUV420P16:
-		case Format::YUV444P16:
-			pixel_size = 2;
-			luma_format = VK_FORMAT_R16_UNORM;
-			chroma_format = VK_FORMAT_R16_UNORM;
-			pipeline.num_planes = 3;
-			break;
+	case Format::YUV420P16:
+	case Format::YUV444P16:
+		pixel_size = 2;
+		luma_format = VK_FORMAT_R16_UNORM;
+		chroma_format = VK_FORMAT_R16_UNORM;
+		pipeline.num_planes = 3;
+		break;
 
-		default:
-			return {};
-		}
+	default:
+		return {};
 	}
 
 	auto image_info = Vulkan::ImageCreateInfo::immutable_2d_image(

@@ -90,7 +90,8 @@ namespace Vulkan
 {
 static constexpr ContextCreationFlags video_context_flags =
 	CONTEXT_CREATION_ENABLE_VIDEO_DECODE_BIT |
-	CONTEXT_CREATION_ENABLE_VIDEO_ENCODE_BIT;
+	CONTEXT_CREATION_ENABLE_VIDEO_ENCODE_BIT |
+	CONTEXT_CREATION_ENABLE_VIDEO_FEATURE_ONLY_BIT;
 
 void Context::set_instance_factory(InstanceFactory *factory)
 {
@@ -369,6 +370,20 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL vulkan_messenger_cb(
 	case VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT:
 		if (messageType == VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT)
 		{
+			// FFmpeg triggers this when decoding. Nothing we can do about it for now.
+			static const char *known_failures[] = {
+				"VUID-VkVideoBeginCodingInfoKHR-slotIndex-07245",
+			};
+
+			if (pCallbackData->pMessageIdName)
+			{
+				for (auto *failure : known_failures)
+				{
+					if (strcmp(failure, pCallbackData->pMessageIdName) == 0)
+						return VK_FALSE;
+				}
+			}
+
 			LOGE("[Vulkan]: Validation Error: %s - %s\n", pCallbackData->pMessageIdName, pCallbackData->pMessage);
 			context->notify_validation_error(pCallbackData->pMessage);
 		}
@@ -383,15 +398,10 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL vulkan_messenger_cb(
 			LOGW("[Vulkan]: Other Warning: %s\n", pCallbackData->pMessage);
 		break;
 
-#if 0
-	case VK_DEBUG_UTILS_MESSAGE_SEVERITY_VERBOSE_BIT_EXT:
 	case VK_DEBUG_UTILS_MESSAGE_SEVERITY_INFO_BIT_EXT:
 		if (messageType == VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT)
 			LOGI("[Vulkan]: Validation Info: %s\n", pCallbackData->pMessage);
-		else
-			LOGI("[Vulkan]: Other Info: %s\n", pCallbackData->pMessage);
 		break;
-#endif
 
 	default:
 		return VK_FALSE;
@@ -672,6 +682,7 @@ bool Context::create_instance(const char * const *instance_ext, uint32_t instanc
 
 	force_no_validation = Util::get_environment_bool("GRANITE_VULKAN_NO_VALIDATION", false);
 	VkValidationFeaturesEXT validation_features = { VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT };
+	VkValidationFeatureEnableEXT validate_features_enable[4];
 
 	if (!force_no_validation && has_layer("VK_LAYER_KHRONOS_validation"))
 	{
@@ -683,22 +694,39 @@ bool Context::create_instance(const char * const *instance_ext, uint32_t instanc
 		std::vector<VkExtensionProperties> layer_exts(layer_ext_count);
 		vkEnumerateInstanceExtensionProperties("VK_LAYER_KHRONOS_validation", &layer_ext_count, layer_exts.data());
 
-		if (Util::get_environment_bool("GRANITE_VULKAN_SYNC_VALIDATION", false))
+		bool has_validation_features = find_if(begin(layer_exts), end(layer_exts), [](const VkExtensionProperties &e)
 		{
-			// Tons of false positives around timeline semaphores atm, so don't bother.
-			if (find_if(begin(layer_exts), end(layer_exts), [](const VkExtensionProperties &e)
+			return strcmp(e.extensionName, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME) == 0;
+		}) != end(layer_exts);
+
+		if (has_validation_features)
+		{
+			instance_exts.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
+			validation_features.pEnabledValidationFeatures = validate_features_enable;
+			validation_features.pNext = info.pNext;
+			info.pNext = &validation_features;
+
+			if (Util::get_environment_bool("GRANITE_VULKAN_PRINTF", false))
 			{
-				return strcmp(e.extensionName, VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME) == 0;
-			}) != end(layer_exts))
+				LOGI("Enabling VK_EXT_validation_features for printf.\n");
+				validate_features_enable[validation_features.enabledValidationFeatureCount++] =
+					VK_VALIDATION_FEATURE_ENABLE_DEBUG_PRINTF_EXT;
+			}
+
+			if (Util::get_environment_bool("GRANITE_VULKAN_SYNC_VALIDATION", false))
 			{
-				instance_exts.push_back(VK_EXT_VALIDATION_FEATURES_EXTENSION_NAME);
-				static const VkValidationFeatureEnableEXT validation_sync_features[1] = {
-					VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT,
-				};
 				LOGI("Enabling VK_EXT_validation_features for synchronization validation.\n");
-				validation_features.enabledValidationFeatureCount = 1;
-				validation_features.pEnabledValidationFeatures = validation_sync_features;
-				info.pNext = &validation_features;
+				validate_features_enable[validation_features.enabledValidationFeatureCount++] =
+					VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT;
+			}
+
+			if (Util::get_environment_bool("GRANITE_VULKAN_GPU_VALIDATION", false))
+			{
+				LOGI("Enabling VK_EXT_validation_features for GPU validation.\n");
+				validate_features_enable[validation_features.enabledValidationFeatureCount++] =
+					VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_EXT;
+				validate_features_enable[validation_features.enabledValidationFeatureCount++] =
+					VK_VALIDATION_FEATURE_ENABLE_GPU_ASSISTED_RESERVE_BINDING_SLOT_EXT;
 			}
 		}
 
@@ -1386,6 +1414,11 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 				}
 			}
 		}
+		else if ((flags & CONTEXT_CREATION_ENABLE_VIDEO_FEATURE_ONLY_BIT) != 0 &&
+		         has_extension(VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME))
+		{
+			enabled_extensions.push_back(VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME);
+		}
 
 		if ((flags & CONTEXT_CREATION_ENABLE_VIDEO_ENCODE_BIT) != 0 &&
 		    has_extension(VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME))
@@ -1432,6 +1465,11 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 				}
 			}
 		}
+		else if ((flags & CONTEXT_CREATION_ENABLE_VIDEO_FEATURE_ONLY_BIT) != 0 &&
+		         has_extension(VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME))
+		{
+			enabled_extensions.push_back(VK_KHR_VIDEO_ENCODE_QUEUE_EXTENSION_NAME);
+		}
 	}
 
 	pdf2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
@@ -1458,6 +1496,13 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 
 	if (ext.supports_video_encode_av1)
 		ADD_CHAIN(ext.av1_features, VIDEO_ENCODE_AV1_FEATURES_KHR);
+
+	if ((flags & CONTEXT_CREATION_ENABLE_VIDEO_ENCODE_BIT) != 0 &&
+	    has_extension(VK_KHR_VIDEO_ENCODE_INTRA_REFRESH_EXTENSION_NAME))
+	{
+		enabled_extensions.push_back(VK_KHR_VIDEO_ENCODE_INTRA_REFRESH_EXTENSION_NAME);
+		ADD_CHAIN(ext.intra_refresh_features, VIDEO_ENCODE_INTRA_REFRESH_FEATURES_KHR);
+	}
 
 	if (ext.device_api_core_version >= VK_API_VERSION_1_2)
 	{
@@ -1633,7 +1678,8 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 		ADD_CHAIN(ext.image_compression_control_swapchain_features, IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_FEATURES_EXT);
 	}
 
-	if (has_extension(VK_NV_LOW_LATENCY_2_EXTENSION_NAME))
+	if ((flags & CONTEXT_CREATION_ENABLE_ADVANCED_WSI_BIT) != 0 && requires_swapchain &&
+	    has_extension(VK_NV_LOW_LATENCY_2_EXTENSION_NAME))
 	{
 		enabled_extensions.push_back(VK_NV_LOW_LATENCY_2_EXTENSION_NAME);
 		ext.supports_low_latency2_nv = true;
@@ -1790,6 +1836,24 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 		ext.supports_post_mortem = true;
 	}
 
+	if (has_extension(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME))
+	{
+		enabled_extensions.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+		ADD_CHAIN(ext.cooperative_matrix_features, COOPERATIVE_MATRIX_FEATURES_KHR);
+	}
+
+	if (has_extension(VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME))
+	{
+		enabled_extensions.push_back(VK_VALVE_SHADER_MIXED_FLOAT_DOT_PRODUCT_EXTENSION_NAME);
+		ADD_CHAIN(ext.shader_mixed_float_dot_product_features, SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE);
+	}
+
+	if (has_extension(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME))
+	{
+		enabled_extensions.push_back(VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME);
+		ADD_CHAIN(ext.image_atomic_int64_features, SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT);
+	}
+
 #ifdef GRANITE_VULKAN_PROFILES
 	// Override any features in the profile in strict mode.
 	if (profile.profile && required_profile_strict)
@@ -1873,9 +1937,11 @@ bool Context::create_device(VkPhysicalDevice gpu_, VkSurfaceKHR surface,
 	ext.vk14_features.dynamicRenderingLocalRead = VK_FALSE;
 	ext.vk14_features.globalPriorityQuery = VK_FALSE;
 	ext.vk14_features.pipelineProtectedAccess = VK_FALSE;
-	ext.vk14_features.pipelineRobustness = VK_FALSE;
 	ext.vk14_features.vertexAttributeInstanceRateDivisor = VK_FALSE;
 	ext.vk14_features.vertexAttributeInstanceRateZeroDivisor = VK_FALSE;
+	// Enabling state-based robustness uses robustness2.
+	if (!has_extension(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME) && !has_extension(VK_KHR_ROBUSTNESS_2_EXTENSION_NAME))
+		ext.vk14_features.pipelineRobustness = VK_FALSE;
 	ext.vk14_features.stippledBresenhamLines = VK_FALSE;
 	ext.vk14_features.stippledRectangularLines = VK_FALSE;
 	ext.vk14_features.stippledSmoothLines = VK_FALSE;

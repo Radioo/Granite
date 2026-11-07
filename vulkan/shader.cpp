@@ -528,7 +528,7 @@ void PipelineLayout::init_legacy(const ImmutableSamplerBank *immutable_samplers)
 	device->register_pipeline_layout(pipe_layout, get_hash(), info);
 #endif
 
-	if (!device->get_device_features().descriptor_buffer_features.descriptorBuffer)
+	if (!device->get_device_features().supports_descriptor_buffer)
 		create_update_templates();
 }
 
@@ -1091,6 +1091,9 @@ Shader::Shader(Hash hash, Device *device_, const uint32_t *data, size_t size,
 #ifdef GRANITE_VULKAN_SPIRV_CROSS
 	else if (!reflect_resource_layout(layout, data, size))
 		LOGE("Failed to reflect resource layout.\n");
+#else
+	else
+		LOGE("Attempted to reflect resource layout, but SPIRV-Cross is not enabled in build.\n");
 #endif
 
 	if (layout.bindless_set_mask != 0 && !device->get_device_features().vk12_features.descriptorIndexing)
